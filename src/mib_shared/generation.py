@@ -18,6 +18,7 @@ the same value).
 """
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 
 import httpx
@@ -64,10 +65,15 @@ class Usage:
 
 @dataclass(frozen=True)
 class Completion:
-    """The assistant message and what it cost. `usage` is None when the response carried none."""
+    """The assistant message and what it cost. `usage` is None when the response carried none.
+
+    `truncated` is true when the answer stopped at `max_tokens` (`finish_reason` "length"): a
+    model that loops is cut off there, and its text is then not a whole answer.
+    """
 
     text: str
     usage: Usage | None
+    truncated: bool = False
 
 
 class GenerationCaller:
@@ -169,6 +175,51 @@ class GenerationCaller:
             payload["max_tokens"] = self._max_tokens
         if not (self._thinking if thinking is None else thinking):
             payload["enable_thinking"] = False
+        return await self._post(payload, timeout)
+
+    async def read_image(
+        self,
+        png: bytes,
+        prompt: str,
+        *,
+        model: str | None = None,
+        max_tokens: int | None = None,
+        presence_penalty: float | None = None,
+        min_pixels: int | None = None,
+        max_pixels: int | None = None,
+        timeout: float | None = None,
+    ) -> Completion:
+        """One chat-completions call that reads a PNG image: an OCR model's transcription.
+
+        The user message holds the image, as a base64 data URL with the model's `min_pixels` /
+        `max_pixels` bounds, then the prompt; there is no system message. `max_tokens` and
+        `presence_penalty` apply to this call only: an OCR model can loop on a dense table, and
+        the cap plus the penalty stopped that in the mib-ingestion#223 pilot. Thinking is not
+        sent (an OCR model does not reason). Failures are classified as for `complete`, and no
+        image bytes or prompt text reach an exception message.
+        """
+        image: dict[str, object] = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode("ascii")},
+        }
+        if min_pixels is not None:
+            image["min_pixels"] = min_pixels
+        if max_pixels is not None:
+            image["max_pixels"] = max_pixels
+        payload: dict[str, object] = {
+            "model": model or self._model,
+            "messages": [{"role": "user", "content": [image, {"type": "text", "text": prompt}]}],
+        }
+        if self._temperature is not None:
+            payload["temperature"] = self._temperature
+        if max_tokens or self._max_tokens:
+            payload["max_tokens"] = max_tokens or self._max_tokens
+        if presence_penalty is not None:
+            payload["presence_penalty"] = presence_penalty
+        return await self._post(payload, timeout)
+
+    async def _post(self, payload: dict[str, object], timeout: float | None) -> Completion:
+        """Send one request through the bounded retry and read its answer."""
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
@@ -202,7 +253,11 @@ class GenerationCaller:
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
             raise PermanentGenerationError("generation response has no message content")
-        return Completion(text=content, usage=_usage_from(body))
+        return Completion(
+            text=content,
+            usage=_usage_from(body),
+            truncated=first.get("finish_reason") == "length",
+        )
 
     async def aclose(self) -> None:
         await self._client.aclose()

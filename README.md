@@ -83,6 +83,7 @@ never a moved tag.
 | `0.17.2` | `JWKSCache.aclose()` no longer raises "attached to a different loop" when the retry task belongs to another event loop (a module-level cache shut down by a later test client): it cancels that task thread-safely instead of awaiting it, and `warm()` replaces a retry task left by a closed loop (`mib-shared#47`, `mib-regulations#141`) |
 | `0.18.0` | `GenerationCaller.complete(json_schema=...)` sends `response_format: {"type": "json_schema", "strict": true}`, so the reply must match the schema. `json_output` (`json_object`) accepts any JSON value, and `qwen3.7-flash` answered the mib-ai chat with a bare list (`[2025]`) in up to a third of long calls; with the answer schema it returned the object in 90 of 90 |
 | `0.19.0` | `make_slug(text, *, fallback, max_length=120)`: one rule that turns a title into a URL slug (ASCII, diacritics folded, runs of other characters become one `-`, cut on a `-`, `fallback` then `dokumen` when nothing is left). Pure; uniqueness is the caller's job |
+| `0.20.0` | `GenerationCaller.read_image(png, prompt, *, model, max_tokens, presence_penalty, min_pixels, max_pixels, timeout)`: one OCR call that sends a PNG as a base64 data URL through the same bounded, traced client; `max_tokens` and `presence_penalty` apply to that call only. `Completion.truncated` is true when an answer stopped at `max_tokens` (`finish_reason` "length"), for `complete` too |
 
 ### Migrating to a published wheel later
 
