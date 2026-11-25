@@ -5,6 +5,7 @@ leaves the caller, how a response is read and how a failure is classified.
 """
 from __future__ import annotations
 
+import base64
 import json
 
 import anyio
@@ -281,3 +282,97 @@ def test_construction_requires_base_url_key_and_model():
         GenerationCaller(base_url="https://x", api_key="", model="m")
     with pytest.raises(ValueError):
         GenerationCaller(base_url="https://x", api_key="k", model="")
+
+
+PNG = b"\x89PNG\r\n\x1a\nnot really an image"
+
+
+def read_image(caller: GenerationCaller, **kwargs) -> Completion:
+    async def run():
+        async with caller:
+            return await caller.read_image(PNG, "Read all the text in the image.", **kwargs)
+
+    return anyio.run(run)
+
+
+def test_an_image_is_sent_as_one_user_message_with_a_data_url_then_the_prompt():
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return reply("teks halaman")
+
+    result = read_image(build(handler), min_pixels=3136, max_pixels=9408000)
+
+    assert result.text == "teks halaman"
+    encoded = base64.b64encode(PNG).decode("ascii")
+    assert seen[0]["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{encoded}"},
+                    "min_pixels": 3136,
+                    "max_pixels": 9408000,
+                },
+                {"type": "text", "text": "Read all the text in the image."},
+            ],
+        }
+    ]
+    assert "enable_thinking" not in seen[0]
+
+
+def test_max_tokens_and_presence_penalty_apply_to_one_image_call_only():
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return reply()
+
+    caller = build(handler)
+
+    async def run():
+        async with caller:
+            await caller.read_image(PNG, "p", max_tokens=4096, presence_penalty=1.0)
+            await caller.read_image(PNG, "p")
+
+    anyio.run(run)
+
+    assert (seen[0]["max_tokens"], seen[0]["presence_penalty"]) == (4096, 1.0)
+    assert "max_tokens" not in seen[1] and "presence_penalty" not in seen[1]
+
+
+@pytest.mark.parametrize(
+    ("reason", "truncated"), [("length", True), ("stop", False), (None, False)]
+)
+def test_an_answer_cut_off_at_max_tokens_is_flagged_truncated(reason, truncated):
+    body = {"choices": [{"message": {"content": "abc"}, "finish_reason": reason}]}
+    response = lambda r: httpx.Response(200, json=body)  # noqa: E731
+    assert complete(build(response)).truncated is truncated
+    assert read_image(build(response)).truncated is truncated
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [
+        (503, TransientGenerationError),
+        (429, TransientGenerationError),
+        (400, PermanentGenerationError),
+    ],
+)
+def test_an_image_call_failure_is_classified_as_for_complete(status, error):
+    with pytest.raises(error) as caught:
+        read_image(build(lambda r: httpx.Response(status)))
+    assert caught.value.status_code == status
+
+
+def test_an_image_call_timeout_is_transient_and_names_neither_image_nor_prompt(caplog):
+    def handler(request):
+        raise httpx.ReadTimeout("slow")
+
+    encoded = base64.b64encode(PNG).decode("ascii")
+    with caplog.at_level("DEBUG"), pytest.raises(TransientGenerationError) as caught:
+        read_image(build(handler))
+    assert encoded not in str(caught.value) and "Read all the text" not in str(caught.value)
+    assert encoded not in caplog.text and "Read all the text" not in caplog.text
