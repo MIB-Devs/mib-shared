@@ -1,0 +1,216 @@
+"""Tests for `mib_shared.fake_oss`, driven by the real `OSSClient` so the two cannot drift."""
+
+from __future__ import annotations
+
+import anyio
+import httpx
+import pytest
+
+from mib_shared import RetryPolicy
+from mib_shared.fake_oss import (
+    InvalidKey,
+    ObjectStore,
+    handle_request,
+    main,
+    plan_pull,
+    running_fake_oss,
+    seed_from_dir,
+)
+from mib_shared.oss import OSSClient
+
+BUCKET = "mib-dev"
+KEYS = {"svc-id": "svc-secret"}
+
+
+def client(oss, *, key_id="svc-id", secret="svc-secret") -> OSSClient:
+    return OSSClient(
+        endpoint=oss.endpoint,
+        bucket=BUCKET,
+        access_key_id=key_id,
+        access_key_secret=secret,
+        retry=RetryPolicy(attempts=1, backoff_seconds=0.001),
+    )
+
+
+def run(oss, action, **kwargs):
+    async def go():
+        async with client(oss, **kwargs) as c:
+            return await action(c)
+
+    return anyio.run(go)
+
+
+def test_put_get_delete_round_trip():
+    with running_fake_oss() as oss:
+        put = run(oss, lambda c: c.put_object("v1/html/a", b"<p>hi</p>", content_type="text/html"))
+        assert put.status_code == 200
+        got = run(oss, lambda c: c.get_object("v1/html/a"))
+        assert (got.status_code, got.content, got.headers["content-type"]) == (
+            200,
+            b"<p>hi</p>",
+            "text/html",
+        )
+        assert run(oss, lambda c: c.delete_object("v1/html/a")).status_code == 204
+        assert run(oss, lambda c: c.get_object("v1/html/a")).status_code == 404
+
+
+def test_file_body_is_stored_whole(tmp_path):
+    path = tmp_path / "big.pdf"
+    payload = bytes(range(256)) * 20_000
+    path.write_bytes(payload)
+    with running_fake_oss() as oss:
+        run(oss, lambda c: c.put_object("v1/src/big", path, content_type="application/pdf"))
+        assert oss.store.get("v1/src/big").body == payload
+
+
+def test_listing_pages_by_marker_and_filters_by_prefix():
+    with running_fake_oss() as oss:
+        for n in range(5):
+            oss.store.put(f"v1/text/{n}", b"x" * n, "text/plain")
+        oss.store.put("v1/html/0", b"", "text/html")
+
+        async def collect(c):
+            return [e async for e in c.iter_objects("v1/text/")]
+
+        entries = run(oss, collect)
+        assert [e.key for e in entries] == [f"v1/text/{n}" for n in range(5)]
+        assert [e.size for e in entries] == [0, 1, 2, 3, 4]
+
+        page = run(oss, lambda c: c.list_objects("v1/text/", max_keys=2))
+        assert [e.key for e in page.entries] == ["v1/text/0", "v1/text/1"]
+        assert page.next_marker == "v1/text/1"
+
+
+def test_a_bad_content_md5_is_refused_and_nothing_is_stored():
+    store = ObjectStore()
+    status, _, body = handle_request(store, "PUT", "/k", {"content-md5": "AAAA"}, b"data")
+    assert status == 400 and b"InvalidDigest" in body
+    assert store.keys() == []
+
+
+def test_signatures_are_checked_only_when_keys_are_given():
+    with running_fake_oss(bucket=BUCKET, access_keys=KEYS) as oss:
+        ok = run(oss, lambda c: c.put_object("k", b"v", content_type="text/plain"))
+        assert ok.status_code == 200
+
+        wrong_secret = run(oss, lambda c: c.get_object("k"), secret="nope")
+        assert wrong_secret.status_code == 403 and b"SignatureDoesNotMatch" in wrong_secret.content
+
+        unknown = run(oss, lambda c: c.get_object("k"), key_id="stranger")
+        assert unknown.status_code == 403 and b"InvalidAccessKeyId" in unknown.content
+
+        assert run(oss, lambda c: c.list_objects("")).entries[0].key == "k"
+
+    with running_fake_oss() as lax:
+        assert (
+            run(
+                lax, lambda c: c.put_object("k", b"v", content_type="text/plain"), secret="any"
+            ).status_code
+            == 200
+        )
+
+
+def test_objects_are_plain_files_a_person_can_browse_and_extend(tmp_path):
+    with running_fake_oss(data_dir=tmp_path) as oss:
+        oss.store.put("v1/text/abc/h1", b"kept", "text/plain")
+        assert (tmp_path / "objects" / "v1" / "text" / "abc" / "h1").read_bytes() == b"kept"
+
+        (tmp_path / "objects" / "v1" / "src").mkdir(parents=True)
+        (tmp_path / "objects" / "v1" / "src" / "uu.pdf").write_bytes(b"%PDF-1.7")
+        got = httpx.get(f"{oss.endpoint}/v1/src/uu.pdf", timeout=5)
+        assert (got.content, got.headers["content-type"]) == (b"%PDF-1.7", "application/pdf")
+
+    with running_fake_oss(data_dir=tmp_path) as again:
+        assert again.store.keys() == ["v1/src/uu.pdf", "v1/text/abc/h1"]
+        assert again.store.get("v1/text/abc/h1").content_type == "text/plain"
+
+
+def test_delete_removes_the_object_and_the_folders_it_empties(tmp_path):
+    store = ObjectStore(tmp_path)
+    store.put("v1/text/abc/h1", b"x", "text/plain")
+    store.put("v1/html/keep", b"y", "text/html")
+    store.delete("v1/text/abc/h1")
+    store.delete("v1/text/abc/h1")
+    assert store.keys() == ["v1/html/keep"]
+    assert not (tmp_path / "objects" / "v1" / "text").exists()
+    assert not (tmp_path / "meta" / "v1" / "text").exists()
+    store.delete("v1/html")
+    assert store.keys() == ["v1/html/keep"]
+
+
+@pytest.mark.parametrize(
+    "key", ["../escape", "a/../b", "a//b", "a/", "C:/x", "a" + chr(92) + "b", "a/./b", "x?y"]
+)
+def test_keys_that_could_leave_the_folder_are_refused(key, tmp_path):
+    store = ObjectStore(tmp_path / "bucket")
+    with pytest.raises(InvalidKey):
+        store.put(key, b"x")
+    assert list(tmp_path.rglob("*.*")) == []
+
+
+def test_an_invalid_or_conflicting_key_is_a_clean_http_error():
+    with running_fake_oss() as oss:
+        assert httpx.put(f"{oss.endpoint}/a/%2E%2E/b", content=b"x", timeout=5).status_code == 400
+        assert httpx.put(f"{oss.endpoint}/a", content=b"x", timeout=5).status_code == 200
+        clash = httpx.put(f"{oss.endpoint}/a/b", content=b"x", timeout=5)
+        assert clash.status_code == 409 and b"KeyConflict" in clash.content
+        assert httpx.get(f"{oss.endpoint}/a", timeout=5).content == b"x"
+
+
+def test_a_large_body_streams_both_ways_and_the_connection_stays_usable():
+    payload = bytes(range(256)) * 40_000
+    with running_fake_oss() as oss, httpx.Client(base_url=oss.endpoint, timeout=30) as http:
+        assert http.put("/v1/src/big", content=payload).status_code == 200
+        assert oss.store.get("v1/src/big").size == len(payload)
+        assert http.get("/v1/src/big").content == payload
+        head = http.head("/v1/src/big")
+        assert head.headers["content-length"] == str(len(payload)) and head.content == b""
+        assert http.put("/bad/%2E%2E/k", content=payload).status_code == 400
+        assert http.get("/health").text == "ok"
+
+
+def test_seed_copies_a_folder_under_a_prefix_with_types_from_extensions(tmp_path):
+    src = tmp_path / "samples"
+    (src / "uu").mkdir(parents=True)
+    (src / "uu" / "1.pdf").write_bytes(b"%PDF")
+    (src / "note.txt").write_text("hi")
+    store = ObjectStore(tmp_path / "bucket")
+    assert seed_from_dir(store, src, "v1/src/") == 2
+    assert store.keys() == ["v1/src/note.txt", "v1/src/uu/1.pdf"]
+    assert store.get("v1/src/uu/1.pdf").content_type == "application/pdf"
+    assert seed_from_dir(store, src, "x/", "text/html") == 2
+    assert store.get("x/uu/1.pdf").content_type == "text/html"
+
+
+def test_pull_plan_respects_every_cap_and_skips_what_is_held():
+    store = ObjectStore()
+    store.put("held", b"12345", "text/plain")
+    listing = [("held", 5), ("huge", 900), ("a", 10), ("b", 10), ("c", 10), ("d", 10)]
+    plan = plan_pull(store, listing, max_objects=3, max_bytes=25, max_object_bytes=100)
+    assert (plan.keys, plan.total_bytes) == (["a", "b"], 20)
+    assert (plan.already_held, plan.too_big, plan.over_budget) == (1, 1, 2)
+
+
+def test_cli_seeds_then_serves_the_seeded_folder(tmp_path):
+    src = tmp_path / "samples"
+    src.mkdir()
+    (src / "a.txt").write_text("hello")
+    assert main(["seed", str(src), "--data-dir", str(tmp_path / "d"), "--prefix", "v1/"]) == 0
+    assert (tmp_path / "d" / "objects" / "v1" / "a.txt").read_text() == "hello"
+    with pytest.raises(SystemExit):
+        main(["seed", str(src)])
+
+
+def test_health_keys_and_reset():
+    with running_fake_oss() as oss:
+        oss.store.put("k", b"v", "text/plain")
+        assert httpx.get(f"{oss.endpoint}/health", timeout=5).text == "ok"
+        assert httpx.get(f"{oss.endpoint}/_keys", timeout=5).json() == ["k"]
+        assert httpx.post(f"{oss.endpoint}/_reset", timeout=5).status_code == 204
+        assert oss.store.keys() == []
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+def test_unsupported_methods_are_405(method):
+    status, _, _ = handle_request(ObjectStore(), method, "/k", {}, b"")
+    assert status == 405

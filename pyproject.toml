@@ -30,6 +30,8 @@ dev = ["pytest>=8.0", "ruff>=0.5", "sqlalchemy>=2.0", "alembic>=1.13"]
 mib-check-timeouts = "mib_shared.lint:main"
 # A comment inside a function body fails the build too; the docstring carries it.
 mib-check-function-comments = "mib_shared.comments:main"
+# A local stand-in for the OSS bucket, so development makes no outbound calls to it.
+mib-fake-oss = "mib_shared.fake_oss:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
