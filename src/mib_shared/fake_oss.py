@@ -16,7 +16,10 @@ machines, or drop a PDF in by hand. The content type sits beside it in
 `{data-dir}/meta/{key}.json`; a file with none (one you dropped in) gets its type from
 its extension. Bodies are streamed to and from disk in 1 MiB pieces, so a 450 MB source
 costs no more memory than a small one. Keys are limited to what a Windows file name
-allows, and a key that is also a folder of another key (`a` and `a/b`) is a 409.
+allows. A key can also be a folder of another key (`a` and `a/b`, as `v1/source/{id}` and
+`v1/source/{id}/annexes/x` are): a file cannot be both, so the object `a` is then the file
+`a.__obj` beside the folder `a`. A bucket copied to disk with that convention is served as it
+is, and a key that itself ends in `.__obj` is refused so the two never clash.
 
 Everything is standard library, and runs three ways:
 
@@ -74,6 +77,7 @@ _CHUNK = 1024 * 1024
 _FORBIDDEN_IN_KEY = frozenset('\\:*?"<>|\0')
 _DEFAULT_TYPE = "application/octet-stream"
 _COMMANDS = {"serve", "seed", "pull"}
+_SHADOW = ".__obj"
 
 
 class InvalidKey(ValueError):
@@ -85,12 +89,14 @@ class DigestMismatch(ValueError):
 
 
 class KeyConflict(OSError):
-    """The key is a folder of another key, or another key's folder is this key."""
+    """The key cannot be written to disk even beside the folder or file it clashes with."""
 
 
 def _checked(key: str) -> str:
     parts = key.split("/")
     if not key or any(p in {"", ".", ".."} for p in parts) or _FORBIDDEN_IN_KEY & set(key):
+        raise InvalidKey(key)
+    if key.endswith(_SHADOW):
         raise InvalidKey(key)
     return key
 
@@ -164,6 +170,22 @@ class ObjectStore:
         except (OSError, ValueError, KeyError):
             return guess_content_type(key)
 
+    def _locate(self, key: str) -> Path | None:
+        """The file holding `key`: the plain path, else the `.__obj` beside a folder it names."""
+        path = self._objects / _checked(key)
+        if path.is_file():
+            return path
+        shadow = path.with_name(path.name + _SHADOW)
+        return shadow if shadow.is_file() else None
+
+    def _make_room_for(self, target: Path) -> None:
+        """Move any object that is a parent folder of `target` aside to its `.__obj` file."""
+        for parent in target.parents:
+            if parent == self._objects:
+                break
+            if parent.is_file():
+                os.replace(parent, parent.with_name(parent.name + _SHADOW))
+
     def _describe(self, key: str, path: Path) -> StoredObject:
         stat = path.stat()
         return StoredObject(
@@ -187,7 +209,7 @@ class ObjectStore:
         Raises `DigestMismatch` before anything is stored if `content_md5` is given and
         the body does not match it.
         """
-        target = self._objects / _checked(key)
+        plain = self._objects / _checked(key)
         pieces = [body] if isinstance(body, bytes) else body
         digest = hashlib.md5()
         handle, scratch_name = tempfile.mkstemp(dir=self._scratch)
@@ -200,8 +222,14 @@ class ObjectStore:
                 raise DigestMismatch(key)
             with self._lock:
                 try:
+                    self._make_room_for(plain)
+                    shadow = plain.with_name(plain.name + _SHADOW)
+                    target = shadow if plain.is_dir() else plain
                     target.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(scratch_name, target)
+                    other = shadow if target is plain else plain
+                    if other.is_file():
+                        other.unlink()
                     meta = self._meta_path(key)
                     meta.parent.mkdir(parents=True, exist_ok=True)
                     meta.write_text(
@@ -221,14 +249,14 @@ class ObjectStore:
         return self.put(key, _file_chunks(path), content_type or guess_content_type(str(path)))
 
     def get(self, key: str) -> StoredObject | None:
-        path = self._objects / _checked(key)
-        return self._describe(key, path) if path.is_file() else None
+        path = self._locate(key)
+        return self._describe(key, path) if path else None
 
     def delete(self, key: str) -> None:
         """Remove the object, and any folder it leaves empty. Absent is not an error."""
-        path = self._objects / _checked(key)
         with self._lock:
-            if not path.is_file():
+            path = self._locate(key)
+            if path is None:
                 return
             path.unlink()
             self._meta_path(key).unlink(missing_ok=True)
@@ -251,9 +279,11 @@ class ObjectStore:
                 folder.mkdir(parents=True, exist_ok=True)
 
     def keys(self) -> list[str]:
-        found = []
+        found = set()
         for base, _, names in os.walk(self._objects):
-            found.extend((Path(base) / n).relative_to(self._objects).as_posix() for n in names)
+            for name in names:
+                key = (Path(base) / name).relative_to(self._objects).as_posix()
+                found.add(key.removesuffix(_SHADOW))
         return sorted(found)
 
     def listing(
@@ -264,8 +294,8 @@ class ObjectStore:
         keys = [k for k in self.keys() if k.startswith(prefix) and k > marker]
         page = []
         for key in keys[:limit]:
-            path = self._objects / key
-            if path.is_file():
+            path = self._locate(key)
+            if path:
                 page.append((key, self._describe(key, path)))
         return page, len(keys) > limit
 

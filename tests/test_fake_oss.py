@@ -148,13 +148,40 @@ def test_keys_that_could_leave_the_folder_are_refused(key, tmp_path):
     assert list(tmp_path.rglob("*.*")) == []
 
 
-def test_an_invalid_or_conflicting_key_is_a_clean_http_error():
+def test_an_invalid_key_is_a_clean_http_error():
     with running_fake_oss() as oss:
         assert httpx.put(f"{oss.endpoint}/a/%2E%2E/b", content=b"x", timeout=5).status_code == 400
-        assert httpx.put(f"{oss.endpoint}/a", content=b"x", timeout=5).status_code == 200
-        clash = httpx.put(f"{oss.endpoint}/a/b", content=b"x", timeout=5)
-        assert clash.status_code == 409 and b"KeyConflict" in clash.content
-        assert httpx.get(f"{oss.endpoint}/a", timeout=5).content == b"x"
+        assert httpx.put(f"{oss.endpoint}/a.__obj", content=b"x", timeout=5).status_code == 400
+
+
+def test_a_key_can_also_be_a_folder_of_other_keys(tmp_path):
+    store = ObjectStore(tmp_path)
+    store.put("v1/source/id", b"main", "application/pdf")
+    store.put("v1/source/id/annexes/a1", b"annex", "application/pdf")
+    assert (tmp_path / "objects" / "v1" / "source" / "id.__obj").read_bytes() == b"main"
+    assert store.keys() == ["v1/source/id", "v1/source/id/annexes/a1"]
+    assert store.get("v1/source/id").body == b"main"
+    assert store.get("v1/source/id/annexes/a1").body == b"annex"
+    page, more = store.listing("v1/source/", "", 10)
+    assert [k for k, _ in page] == ["v1/source/id", "v1/source/id/annexes/a1"] and not more
+
+    store.put("v1/source/id", b"main2")
+    assert store.get("v1/source/id").body == b"main2"
+    store.delete("v1/source/id/annexes/a1")
+    assert store.keys() == ["v1/source/id"] and store.get("v1/source/id").body == b"main2"
+    store.delete("v1/source/id")
+    assert store.keys() == []
+
+
+def test_a_folder_copied_with_shadow_files_is_served_as_is(tmp_path):
+    objects = tmp_path / "objects" / "v1" / "source"
+    (objects / "id" / "annexes").mkdir(parents=True)
+    (objects / "id.__obj").write_bytes(b"main")
+    (objects / "id" / "annexes" / "a1").write_bytes(b"annex")
+    with running_fake_oss(data_dir=tmp_path) as oss:
+        assert httpx.get(f"{oss.endpoint}/v1/source/id", timeout=5).content == b"main"
+        assert httpx.get(f"{oss.endpoint}/v1/source/id/annexes/a1", timeout=5).content == b"annex"
+        assert httpx.get(f"{oss.endpoint}/v1/source/id.__obj", timeout=5).status_code == 400
 
 
 def test_a_large_body_streams_both_ways_and_the_connection_stays_usable():
