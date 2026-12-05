@@ -10,6 +10,9 @@ requires-python = ">=3.12"
 dependencies = [
     "anyio>=4.2",
     "fastapi>=0.111",
+    # fastapi 0.165.1 declares opentelemetry-api>=1.44.0 but calls a logs API that only
+    # 1.46.1 has: with 1.46.0 every request through the app raises TypeError. Floor it here.
+    "opentelemetry-api>=1.46.1",
     "httpx>=0.27",
     "pyjwt[crypto]>=2.8",
     "structlog>=24.1",
@@ -30,6 +33,8 @@ dev = ["pytest>=8.0", "ruff>=0.5", "sqlalchemy>=2.0", "alembic>=1.13"]
 mib-check-timeouts = "mib_shared.lint:main"
 # A comment inside a function body fails the build too; the docstring carries it.
 mib-check-function-comments = "mib_shared.comments:main"
+# A local stand-in for the OSS bucket, so development makes no outbound calls to it.
+mib-fake-oss = "mib_shared.fake_oss:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
