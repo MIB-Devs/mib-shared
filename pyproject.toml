@@ -10,6 +10,9 @@ requires-python = ">=3.12"
 dependencies = [
     "anyio>=4.2",
     "fastapi>=0.111",
+    # fastapi 0.165.1 declares opentelemetry-api>=1.44.0 but calls a logs API that only
+    # 1.46.1 has: with 1.46.0 every request through the app raises TypeError. Floor it here.
+    "opentelemetry-api>=1.46.1",
     "httpx>=0.27",
     "pyjwt[crypto]>=2.8",
     "structlog>=24.1",
