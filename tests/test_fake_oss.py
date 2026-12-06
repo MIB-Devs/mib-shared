@@ -228,6 +228,15 @@ def test_cli_seeds_then_serves_the_seeded_folder(tmp_path):
         main(["seed", str(src)])
 
 
+def test_files_added_by_hand_are_listed_after_a_refresh(tmp_path):
+    with running_fake_oss(data_dir=tmp_path) as oss:
+        assert httpx.get(f"{oss.endpoint}/_keys", timeout=5).json() == []
+        (tmp_path / "objects" / "late").write_bytes(b"x")
+        assert httpx.get(f"{oss.endpoint}/_keys", timeout=5).json() == []
+        assert httpx.post(f"{oss.endpoint}/_refresh", timeout=5).status_code == 204
+        assert httpx.get(f"{oss.endpoint}/_keys", timeout=5).json() == ["late"]
+
+
 def test_health_keys_and_reset():
     with running_fake_oss() as oss:
         oss.store.put("k", b"v", "text/plain")

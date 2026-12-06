@@ -8,6 +8,7 @@ it. This speaks just the object API `mib_shared.oss.OSSClient` uses, path-style 
     GET /?prefix=&marker=&max-keys= ListObjects, the XML shape OSS answers with
     GET /health                     liveness, for a compose healthcheck
     GET /_keys                      every key held, as JSON, for tests and a quick look
+    POST /_refresh                  re-read the folder after files were added by hand
     POST /_reset                    drop every object
 
 Objects are plain files. The key `v1/text/{id}/{hash}` is the file
@@ -64,7 +65,6 @@ import shutil
 import sys
 import tempfile
 import threading
-import time
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -81,7 +81,6 @@ _FORBIDDEN_IN_KEY = frozenset('\\:*?"<>|\0')
 _DEFAULT_TYPE = "application/octet-stream"
 _COMMANDS = {"serve", "seed", "pull"}
 _SHADOW = ".__obj"
-_INDEX_TTL = 30.0
 
 
 class InvalidKey(ValueError):
@@ -158,7 +157,6 @@ class ObjectStore:
         self._scratch = self.root / "scratch"
         self._lock = threading.Lock()
         self._index: list[str] | None = None
-        self._indexed_at = 0.0
         for folder in (self._objects, self._meta, self._scratch):
             folder.mkdir(parents=True, exist_ok=True)
 
@@ -296,14 +294,18 @@ class ObjectStore:
         return sorted(found)
 
     def keys(self) -> list[str]:
-        """Every key, sorted. Walking 170,000 files takes a while, so listings share one walk
-        that a write drops and that otherwise expires after `_INDEX_TTL` seconds: a file
-        dropped in by hand shows up within that time."""
+        """Every key, sorted. Walking 170,000 files takes minutes through a Docker bind mount,
+        so the walk is kept until a write drops it. Files put in the folder by hand while the
+        server runs show up after `refresh()` (`POST /_refresh`), or a restart."""
         with self._lock:
-            if self._index is None or time.monotonic() - self._indexed_at > _INDEX_TTL:
+            if self._index is None:
                 self._index = self._walk()
-                self._indexed_at = time.monotonic()
             return self._index
+
+    def refresh(self) -> None:
+        """Forget the key index so the next listing walks the folder again."""
+        with self._lock:
+            self._index = None
 
     def listing(
         self, prefix: str, marker: str, limit: int
@@ -422,6 +424,9 @@ def handle_request(
         return 200, {"Content-Type": "text/plain"}, b"ok"
     if method == "GET" and path == "/_keys":
         return 200, {"Content-Type": "application/json"}, json.dumps(store.keys()).encode()
+    if method == "POST" and path == "/_refresh":
+        store.refresh()
+        return 204, {}, b""
     if method == "POST" and path == "/_reset":
         store.clear()
         return 204, {}, b""
