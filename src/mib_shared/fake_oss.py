@@ -53,8 +53,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import bisect
 import hashlib
 import hmac
+import itertools
 import json
 import mimetypes
 import os
@@ -62,6 +64,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -78,6 +81,7 @@ _FORBIDDEN_IN_KEY = frozenset('\\:*?"<>|\0')
 _DEFAULT_TYPE = "application/octet-stream"
 _COMMANDS = {"serve", "seed", "pull"}
 _SHADOW = ".__obj"
+_INDEX_TTL = 30.0
 
 
 class InvalidKey(ValueError):
@@ -153,6 +157,8 @@ class ObjectStore:
         self._meta = self.root / "meta"
         self._scratch = self.root / "scratch"
         self._lock = threading.Lock()
+        self._index: list[str] | None = None
+        self._indexed_at = 0.0
         for folder in (self._objects, self._meta, self._scratch):
             folder.mkdir(parents=True, exist_ok=True)
 
@@ -227,6 +233,7 @@ class ObjectStore:
                     target = shadow if plain.is_dir() else plain
                     target.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(scratch_name, target)
+                    self._index = None
                     other = shadow if target is plain else plain
                     if other.is_file():
                         other.unlink()
@@ -259,6 +266,7 @@ class ObjectStore:
             if path is None:
                 return
             path.unlink()
+            self._index = None
             self._meta_path(key).unlink(missing_ok=True)
             for base, start in (
                 (self._objects, path.parent),
@@ -275,10 +283,11 @@ class ObjectStore:
     def clear(self) -> None:
         with self._lock:
             for folder in (self._objects, self._meta):
+                self._index = None
                 shutil.rmtree(folder, ignore_errors=True)
                 folder.mkdir(parents=True, exist_ok=True)
 
-    def keys(self) -> list[str]:
+    def _walk(self) -> list[str]:
         found = set()
         for base, _, names in os.walk(self._objects):
             for name in names:
@@ -286,12 +295,31 @@ class ObjectStore:
                 found.add(key.removesuffix(_SHADOW))
         return sorted(found)
 
+    def keys(self) -> list[str]:
+        """Every key, sorted. Walking 170,000 files takes a while, so listings share one walk
+        that a write drops and that otherwise expires after `_INDEX_TTL` seconds: a file
+        dropped in by hand shows up within that time."""
+        with self._lock:
+            if self._index is None or time.monotonic() - self._indexed_at > _INDEX_TTL:
+                self._index = self._walk()
+                self._indexed_at = time.monotonic()
+            return self._index
+
     def listing(
         self, prefix: str, marker: str, limit: int
     ) -> tuple[list[tuple[str, StoredObject]], bool]:
         """One ListObjects page: the keys under `prefix` after `marker`, in key order, and
         whether more follow."""
-        keys = [k for k in self.keys() if k.startswith(prefix) and k > marker]
+        everything = self.keys()
+        start = bisect.bisect_left(everything, max(prefix, marker))
+        keys = []
+        for key in itertools.islice(everything, start, None):
+            if not key.startswith(prefix):
+                break
+            if key > marker:
+                keys.append(key)
+                if len(keys) > limit:
+                    break
         page = []
         for key in keys[:limit]:
             path = self._locate(key)
