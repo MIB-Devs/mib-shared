@@ -132,6 +132,7 @@ never a moved tag.
 | `0.19.0` | `make_slug(text, *, fallback, max_length=120)`: one rule that turns a title into a URL slug (ASCII, diacritics folded, runs of other characters become one `-`, cut on a `-`, `fallback` then `dokumen` when nothing is left). Pure; uniqueness is the caller's job |
 | `0.20.0` | `GenerationCaller.read_image(png, prompt, *, model, max_tokens, presence_penalty, min_pixels, max_pixels, timeout)`: one OCR call that sends a PNG as a base64 data URL through the same bounded, traced client; `max_tokens` and `presence_penalty` apply to that call only. `Completion.truncated` is true when an answer stopped at `max_tokens` (`finish_reason` "length"), for `complete` too |
 | `0.21.0` | `mib_shared.fake_oss` (`mib-fake-oss`): a stdlib-only stand-in for the OSS bucket for local development, with objects as plain files, optional signature checks, and `serve`, `seed` and a capped `pull`. Also requires `opentelemetry-api>=1.46.1` (fastapi 0.165.1 breaks on 1.46.0) |
+| `0.22.0` | `fake_oss`: a key that is also a folder of other keys (`v1/source/{id}` and `v1/source/{id}/annexes/x`) is stored as `{key}.__obj` beside the folder, as an OSS backup copied to disk has it; listings read one cached key index instead of walking the folder per page, and `POST /_refresh` re-reads the folder after files are added by hand |
 
 ### Migrating to a published wheel later
 
