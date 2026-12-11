@@ -6,7 +6,7 @@ probes, and the traced HTTP client. It must never carry domain logic or ORM
 models — a shared library that knows about regulations is a distributed
 monolith wearing four containers.
 """
-__version__ = "0.22.0"
+__version__ = "0.23.0"
 
 from mib_shared.auth import (
     ALLOWED_ALGORITHMS,
@@ -30,8 +30,11 @@ from mib_shared.embeddings import (
 from mib_shared.errors import ErrorEnvelope, install_error_handlers
 from mib_shared.features import (
     FEATURES,
+    FeaturesUnavailable,
+    FeatureSwitches,
     UnknownFeatureError,
     feature_enabled,
+    http_features_loader,
     parse_features_off,
     require_feature,
 )
@@ -86,6 +89,8 @@ from mib_shared.visitor import VISITOR_IP_HEADER, visitor_ip
 
 __all__ = [
     "FEATURES",
+    "FeatureSwitches",
+    "FeaturesUnavailable",
     "ALLOWED_ALGORITHMS",
     "DEFAULT_TIMEOUT",
     "GUEST_COOKIE",
@@ -130,6 +135,7 @@ __all__ = [
     "current_context",
     "evaluate_readiness",
     "feature_enabled",
+    "http_features_loader",
     "get_logger",
     "guest_id",
     "has_capability",
