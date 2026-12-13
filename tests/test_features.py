@@ -16,7 +16,6 @@ from mib_shared.features import (
     UnknownFeatureError,
     feature_enabled,
     http_features_loader,
-    parse_features_off,
     require_feature,
 )
 from mib_shared.http_client import RetryPolicy, TracedAsyncClient
@@ -27,33 +26,6 @@ def test_every_name_is_dotted_by_surface():
     assert all(n.startswith("admin.") for n in ADMIN_FEATURES)
     assert all(n.startswith("user.") for n in USER_FEATURES)
     assert FEATURES == ADMIN_FEATURES | USER_FEATURES
-
-
-@pytest.mark.parametrize("raw", [None, "", "  ", " , ,"])
-def test_empty_means_everything_on(raw):
-    assert parse_features_off(raw) == frozenset()
-
-
-def test_names_are_trimmed_and_deduplicated():
-    parsed = parse_features_off(" admin.tax , user.signup,admin.tax,")
-    assert parsed == {"admin.tax", "user.signup"}
-
-
-def test_an_iterable_is_read_like_the_string():
-    assert parse_features_off(["admin.tax", " user.signup "]) == {"admin.tax", "user.signup"}
-
-
-def test_unknown_names_fail_and_are_all_named():
-    with pytest.raises(UnknownFeatureError) as raised:
-        parse_features_off("admin.tax,admin.taxx,user.chat")
-    message = str(raised.value)
-    assert "admin.taxx" in message and "user.chat" in message
-    assert "user.ai_chat" in message
-
-
-def test_the_surface_prefix_alone_is_not_a_name():
-    with pytest.raises(UnknownFeatureError):
-        parse_features_off("admin")
 
 
 def test_feature_enabled():
@@ -142,20 +114,8 @@ class _Loader:
         return list(self.off)
 
 
-def _switches(loader, *, force_off=frozenset(), clock=None):
-    return FeatureSwitches(
-        loader=loader, force_off=force_off, cache_seconds=30, clock=clock or _Clock()
-    )
-
-
-def test_switches_join_the_loaded_names_with_the_force_off():
-    switches = _switches(_Loader(["user.pricing"]), force_off=frozenset({"user.signup"}))
-    assert asyncio.run(switches.off()) == {"user.pricing", "user.signup"}
-
-
-def test_a_force_off_name_stays_off_whatever_the_loader_says():
-    switches = _switches(_Loader([]), force_off=frozenset({"user.signup"}))
-    assert "user.signup" in asyncio.run(switches.off())
+def _switches(loader, *, clock=None):
+    return FeatureSwitches(loader=loader, cache_seconds=30, clock=clock or _Clock())
 
 
 def test_the_answer_is_cached_for_the_lifetime_then_loaded_again():
@@ -214,11 +174,6 @@ def test_an_unknown_loaded_name_is_dropped_and_logged(capsys):
     switches = _switches(_Loader(["user.retired", "user.pricing"]))
     assert asyncio.run(switches.off()) == {"user.pricing"}
     assert "feature_unknown" in capsys.readouterr().out
-
-
-def test_an_unknown_force_off_name_fails_at_construction():
-    with pytest.raises(UnknownFeatureError):
-        _switches(_Loader(), force_off=frozenset({"user.chat"}))
 
 
 def _identity(handler) -> TracedAsyncClient:

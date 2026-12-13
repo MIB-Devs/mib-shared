@@ -1,14 +1,13 @@
-"""Feature switches: one list in `FEATURES_OFF`, read the same way by every service (mib-infra#107).
+"""Feature switches: which features are off, read the same way by every service (mib-infra#107).
 
-A feature outside the agreed scope is switched off from configuration, with its code
-left in place and no release needed. The value is a comma-separated list of names
-(empty means everything on); `mib-infra` defines it once and passes it to each
-service that serves or guards a feature, so the UI and the API cannot disagree.
+A feature outside the agreed scope is switched off, with its code left in place and no
+release needed. `mib-identity` keeps the switches in `identity.feature_flags`, changed
+with SQL and no restart (mib-identity#119); the `FEATURES_OFF` environment variable is
+no longer read.
 
 **Names are dotted by surface:** `admin.<feature>` and `user.<feature>`. `FEATURES`
-is the fixed list. A name outside it is an error at start (`parse_features_off`), so
-a typo cannot leave a feature on by accident. The same list is documented in
-`mib-infra/docs/feature-flags.md`; change both together.
+is the fixed list, documented in `mib-infra/docs/feature-flags.md`; change both
+together. A name outside it in code is a programming error (`UnknownFeatureError`).
 
 **This is a global kill switch, not an entitlement.** Whether a plan may use a
 capability (`regulations.compile_compare`, `ai.summary`) is `require_capability`'s
@@ -20,10 +19,8 @@ the dependency: the reads other parts of the system consume stay on, so "off"
 means "cannot be edited from the admin", never "not running". A `user.*` feature
 is refused for every method.
 
-**Switched live, from a table** (mib-shared#60): `mib-identity` keeps the switches in
-`identity.feature_flags`, changed with SQL and no restart. `FeatureSwitches` is how a
-service reads them: the names a loader reports off, cached for a few seconds, joined
-with `FEATURES_OFF`, which stays a force-off. A failed load keeps the last answer; with
+**Read live** (mib-shared#60): `FeatureSwitches` is how a service reads them: the names
+a loader reports off, cached for a few seconds. A failed load keeps the last answer; with
 no answer yet every feature is off (fail closed, the owner's decision), so an
 out-of-scope feature never shows while the switches are unknown.
 """
@@ -76,28 +73,7 @@ FEATURES = ADMIN_FEATURES | USER_FEATURES
 
 
 class UnknownFeatureError(ValueError):
-    """A name outside `FEATURES`. A `ValueError`, so a settings validator reports it at start."""
-
-
-def parse_features_off(raw: str | Iterable[str] | None) -> frozenset[str]:
-    """The set of switched-off features in a `FEATURES_OFF` value.
-
-    Names are trimmed, blanks and repeats are ignored, and an empty or missing value
-    is an empty set. Raises `UnknownFeatureError` naming every unknown entry, so a
-    service whose settings parse this fails at start with a message that says what
-    to fix.
-    """
-    if raw is None:
-        return frozenset()
-    names = raw.split(",") if isinstance(raw, str) else raw
-    wanted = {name.strip() for name in names if name.strip()}
-    unknown = sorted(wanted - FEATURES)
-    if unknown:
-        raise UnknownFeatureError(
-            f"FEATURES_OFF names unknown feature(s): {', '.join(unknown)}. "
-            f"Valid names: {', '.join(sorted(FEATURES))}."
-        )
-    return frozenset(wanted)
+    """A name outside `FEATURES`: a misspelt name in code, caught where the switch is declared."""
 
 
 def feature_enabled(name: str, features_off: frozenset[str]) -> bool:
@@ -114,10 +90,9 @@ Loader = Callable[[], Awaitable[Iterable[str]]]
 
 
 class FeatureSwitches:
-    """The switched-off features now: a loader's answer, cached, joined with a force-off set.
+    """The switched-off features now: a loader's answer, cached.
 
-    `force_off` is the service's `FEATURES_OFF`, always off whatever the loader says. The
-    loader returns the names switched off at the source (raising on failure) and is called
+    The loader returns the names switched off at the source (raising on failure) and is called
     at most once per `cache_seconds`; concurrent callers on an expired cache share one call.
     A failed load keeps the previous answer and is tried again after the same interval, not
     per request. Until a load has succeeded every feature is off. A loaded name outside
@@ -128,15 +103,10 @@ class FeatureSwitches:
         self,
         *,
         loader: Loader,
-        force_off: frozenset[str] = frozenset(),
         cache_seconds: float = 30.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        unknown = sorted(set(force_off) - FEATURES)
-        if unknown:
-            raise UnknownFeatureError(f"force_off names unknown feature(s): {', '.join(unknown)}.")
         self._loader = loader
-        self._force_off = frozenset(force_off)
         self._cache_seconds = cache_seconds
         self._clock = clock
         self._loaded: frozenset[str] | None = None
@@ -152,7 +122,7 @@ class FeatureSwitches:
                     await self._load()
         if self._loaded is None:
             return FEATURES
-        return self._loaded | self._force_off
+        return self._loaded
 
     def reset(self) -> None:
         """Forget the loaded answer, so the next `off()` loads again. For tests."""
@@ -267,6 +237,5 @@ __all__ = [
     "UnknownFeatureError",
     "feature_enabled",
     "http_features_loader",
-    "parse_features_off",
     "require_feature",
 ]
