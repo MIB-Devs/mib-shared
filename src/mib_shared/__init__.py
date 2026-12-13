@@ -6,7 +6,7 @@ probes, and the traced HTTP client. It must never carry domain logic or ORM
 models — a shared library that knows about regulations is a distributed
 monolith wearing four containers.
 """
-__version__ = "0.23.0"
+__version__ = "0.24.0"
 
 from mib_shared.auth import (
     ALLOWED_ALGORITHMS,
@@ -35,7 +35,6 @@ from mib_shared.features import (
     UnknownFeatureError,
     feature_enabled,
     http_features_loader,
-    parse_features_off,
     require_feature,
 )
 from mib_shared.generation import (
@@ -144,7 +143,6 @@ __all__ = [
     "mint_guest_token",
     "new_trace_context",
     "optional_principal",
-    "parse_features_off",
     "parse_traceparent",
     "require_capability",
     "require_feature",
