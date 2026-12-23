@@ -28,17 +28,21 @@ carries a timeout, a bounded retry, a defined fallback, and `traceparent`
 propagation as one unit (FR-BE-21, FR-BE-25):
 
 ```python
-from mib_shared import TracedAsyncClient
+from mib_shared import TracedAsyncClient, service_call_headers
 
 client = TracedAsyncClient("http://mib-retrieval:8000", service="retrieval")
 
-# Degrades instead of failing: a Qwen outage becomes lexical search, not a 500.
+# Degrades instead of failing: the caller gets None and decides, not a 500.
 hits = await client.post(
-    "/internal/retrieve",
-    json={"q": prompt},
+    "/internal/v1/retrieve",
+    json={"prompt": prompt, "corpus": "regulation"},
+    headers=service_call_headers("mib-ai"),
     fallback=lambda cause: None,
 )
 ```
+
+A call made outside a request (a worker, a one-shot job) starts a trace of its own, but the
+caller's log lines do not join it. Wrap the run in `trace_context(new_trace_context())` for that.
 
 Retries apply to idempotent methods only. A `POST` is retried **only** when the
 caller declares `idempotent=True` — repeating a POST that already created a
@@ -83,5 +87,5 @@ mib-check-function-comments app tests
 What the code needs said goes in the function's docstring, kept compact; a comment
 in the middle of a body drifts from the code it describes. Tool directives
 (`# noqa`, `# type:`, `# pragma:`, `# fmt:`, `# ruff:`, `# pyright:`, `# mypy:`,
-`# pylint:`, `# nosec`, `# mib: timeout-ok`) stay. Module- and class-level comments
+`# pylint:`, `# nosec`, `# isort:`, `# mib: timeout-ok`) stay. Module- and class-level comments
 are not checked, and Alembic `migrations/` stay out of the targets.

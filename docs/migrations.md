@@ -7,8 +7,7 @@ The shared Alembic setup for services that own a schema.
 ## Migrations
 
 For the four services that own a schema — `mib-identity`, `mib-ai`,
-`mib-ingestion`, `mib-rag`. Their `migrations/env.py` files were byte-identical
-except for which schema and version table they named; this is that, once.
+`mib-ingestion`, `mib-rag`.
 
 ```python
 # migrations/env.py
@@ -39,8 +38,8 @@ inherit them. Declare `mib-shared[migrations]` where you use it.
 
 `include_schemas=True` makes Alembic reflect the whole database, and **anything
 it reflects but cannot find in `target_metadata` it proposes to DROP.** One schema
-here has two owners: `ai_summary_events` and `ai_summaries` belong to mib-ai but
-live in `identity` (`FR-BE-15`). So without a filter, autogenerate in
+here has two owners: mib-ai's tables (`ai_summary_events`, `ai_document_summaries`,
+`ai_chat_turns`) live in `identity` (`FR-BE-15`). So without a filter, autogenerate in
 mib-identity emits `drop_table` for mib-ai's tables, and autogenerate in mib-ai
 emits `drop_table` for `users`. Migrations run automatically on deploy, so that
 is data loss on the next release, not something review catches.
@@ -55,10 +54,9 @@ not holding. `mib-identity/tests/test_schema.py` is the reference.
 
 `NAMING_CONVENTION` reproduces the names PostgreSQL picks itself — `users_pkey`,
 `sso_sessions_user_id_fkey`, `plans_code_key`. That is deliberate and load
-bearing: it lets a service with hand-written DDL adopt metadata and regenerate
-its baseline with **no** change to the schema, which is what makes the
-regeneration reviewable. It also means a constraint added later without an
-explicit name still gets a name Alembic knows, so a later migration can drop it.
+bearing: the names already in the databases match. It also means a constraint
+added later without an explicit name still gets a name Alembic knows, so a later
+migration can drop it.
 
 Changing these patterns invalidates every adopting service's
 schema-equivalence proof at once. `tests/test_migrations.py` pins them.

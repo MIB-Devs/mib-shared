@@ -141,4 +141,5 @@ SHA-256 of the caller's token, so a receiver cannot present it as that caller) o
 accepted, `MIB_SERVICE_TOKEN_<CALLER>` (the token itself). They are compared in constant time. Every failure — unknown caller, missing credential,
 wrong token, or an authentic service that is not on this endpoint's allowlist —
 returns the **same** 403, so a caller cannot enumerate which services exist or
-which are configured.
+which are configured. A receiver should hold the digest: with the token itself, a compromised
+receiver could call other services as that caller (`mib-infra#114`).

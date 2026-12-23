@@ -36,6 +36,9 @@ To cut a release: bump `version` in `pyproject.toml` and `__version__` in
 git tag -a v0.2.0 -m "mib-shared 0.2.0" && git push origin v0.2.0
 ```
 
+Use the new version's number in both places. Services move by changing the tag in their own
+`pyproject.toml`, each when it needs to, so they are not all on the same version.
+
 Tags are immutable once a service pins them. Re-pointing a tag would change what
 a service installs without changing its pin, so a correction is a new version,
 never a moved tag.
@@ -47,7 +50,7 @@ never a moved tag.
 | `0.2.1` | `configure_logging` renders tracebacks — `log.exception` was emitting `"exc_info": true` and discarding the stack |
 | `0.2.2` | The 500 handler passes `trace_id` and `request_id` explicitly, so the log line for an unhandled exception carries them |
 | `0.3.0` | Local token verification, capability checks, service credentials, and the JWKS cache (#1) |
-| `0.4.0` | `mib_shared.migrations`: shared Alembic naming convention, options, and the `own_tables_only` autogenerate filter (#12 pending) |
+| `0.4.0` | `mib_shared.migrations`: shared Alembic naming convention, options, and the `own_tables_only` autogenerate filter (#13) |
 | `0.5.0` | `optional_principal` for endpoints serving visitors and members alike, plus `JWKSCache.has_keys` and `.warm()` so a service can report readiness on whether it can verify anything (#14) |
 | `0.6.0` | `MIB_SERVICE_TOKEN_<NAME>` accepts several comma-separated tokens, so a service credential can be rotated with an overlap window (#15) |
 | `0.7.0` | `mib_shared.embeddings.EmbeddingCaller`: one bounded call against an OpenAI-compatible embeddings endpoint (request/response contract and permanent/transient error classification), extracted out of `mib-rag` and `mib-retrieval`'s independently-written, near-identical clients. Batching, concurrency, and any circuit breaker stay in the consumer — this is the part of the call that was actually duplicated |
@@ -93,7 +96,7 @@ NuGet, RubyGems and containers — so the realistic targets are PyPI (public, no
 credential for consumers, publish token needed here) or a private index such as
 CodeArtifact or Artifactory (a credential for every consumer, which is the thing
 going public just removed). PyPI would also mean claiming the `mib-shared` name,
-which is not reserved today.
+which this project has not reserved.
 
 Pinning commit SHAs or vendoring the source would both break the version-as-
 interface property, which is why neither is used: a SHA has no version identity

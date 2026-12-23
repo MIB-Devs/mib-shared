@@ -12,24 +12,27 @@ ListObjects), standard library only. Objects are **plain files**: the key
 `v1/text/{id}/{hash}` is `{data-dir}/objects/v1/text/{id}/{hash}`, its content type is in
 `{data-dir}/meta/`, and a file you drop in by hand gets its type from its extension.
 Bodies stream to and from disk, so a 450 MB source needs no more memory than a small one.
+A key that is also a folder of other keys (`v1/source/{id}`, with its annexes below it) is
+stored as `{key}.__obj` beside the folder.
 
 ```bash
-mib-fake-oss --port 8000 --data-dir D:\mib-oss-data     # any folder, outside Docker
+mib-fake-oss --port 8000 --data-dir D:/mib-oss-data     # any folder, outside Docker
 mib-fake-oss --bucket mib-dev --access-key dev-id:dev-secret   # also verify signatures
 ```
 
 Then set `OSS_ENDPOINT=http://localhost:8000` (in compose: `http://fake-oss:8000`) and any
 key pair. Without `--access-key` every signature is accepted; with it, a bad signature is
 a 403 as on the real bucket. `Content-MD5` is always checked. Extras: `GET /health`,
-`GET /_keys`, `POST /_reset`. In compose, bind-mount the same folder:
+`GET /_keys`, `POST /_refresh` (needed after you add files by hand while it runs) and
+`POST /_reset`, which **deletes every object in the folder**. In compose, bind-mount the same folder:
 `volumes: ["D:/mib-oss-data:/data"]` with `--data-dir /data --host 0.0.0.0`.
 
 **Filling it.** The data is the client's documents: keep the folder out of git.
 
 ```bash
-mib-fake-oss seed ./samples --data-dir D:\mib-oss-data --prefix v1/src/   # a local folder
-mib-fake-oss pull --prefix v1/text/ --data-dir D:\mib-oss-data            # dry run
-mib-fake-oss pull --prefix v1/text/ --data-dir D:\mib-oss-data --yes      # download
+mib-fake-oss seed ./samples --data-dir D:/mib-oss-data --prefix v1/src/   # a local folder
+mib-fake-oss pull --prefix v1/text/ --data-dir D:/mib-oss-data            # dry run
+mib-fake-oss pull --prefix v1/text/ --data-dir D:/mib-oss-data --yes      # download
 ```
 
 `pull` is the one command that reads the real bucket, so the one that costs egress. It
