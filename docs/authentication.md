@@ -116,6 +116,10 @@ report itself unready, so an operator reads `/ready` rather than watching a
 container restart every few seconds. It also removes the first-request fetch cost
 after a deploy.
 
+A warm-up that finds no keys is retried in the background (`mib-shared#47`): one attempt per `min_refresh_interval` (30 s)
+until keys load, never right behind an attempt a request made, then it stops; `aclose()` cancels it. `/ready` only reads a
+flag and makes no call.
+
 ### Service-to-service (`FR-BE-20`)
 
 Being on the internal network is not authentication — a compromised container is
