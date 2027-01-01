@@ -34,6 +34,10 @@ and fills the folder two ways, neither of which touches the real bucket unless y
     mib-fake-oss pull --prefix v1/text/ --data-dir D:\\mib-oss-data          dry run
     mib-fake-oss pull --prefix v1/text/ --data-dir D:\\mib-oss-data --yes    downloads
 
+With `--base-dir` the bucket is two folders: reads fall back to the base, writes and deletes
+stay in `--data-dir`, and the base is never written, so it can be a read-only mount that
+several runs share. `POST /_reset` then drops your changes and the base shows again.
+
 `pull` is the only command that reads the real bucket and so the only one that costs
 egress. It lists first, stays inside `--max-objects`, `--max-mb` and `--max-object-mb`,
 skips what the folder already holds, and downloads nothing without `--yes`. Its
@@ -81,6 +85,7 @@ _FORBIDDEN_IN_KEY = frozenset('\\:*?"<>|\0')
 _DEFAULT_TYPE = "application/octet-stream"
 _COMMANDS = {"serve", "seed", "pull"}
 _SHADOW = ".__obj"
+_DELETED_LOG = "deleted.log"
 
 
 class InvalidKey(ValueError):
@@ -144,9 +149,23 @@ class ObjectStore:
     With no `data_dir` the bucket lives in a temporary folder that `close()` removes.
     A write goes to a scratch file and is renamed into place, so a reader never sees half
     an object.
+
+    With a `base_dir` (a folder of the same layout) a key not in `data_dir` is read from there.
+    The base is never written: a changed object lands in `data_dir`, and a deleted one is
+    recorded in `data_dir/deleted.log` (`-key` deleted, `+key` written again).
     """
 
-    def __init__(self, data_dir: str | os.PathLike[str] | None = None) -> None:
+    def __init__(
+        self,
+        data_dir: str | os.PathLike[str] | None = None,
+        base_dir: str | os.PathLike[str] | None = None,
+    ) -> None:
+        self._base = Path(base_dir) if base_dir else None
+        if self._base is not None:
+            if not (self._base / "objects").is_dir():
+                raise FileNotFoundError(f"no objects folder in the base {self._base}")
+            if data_dir is not None and Path(data_dir).resolve() == self._base.resolve():
+                raise ValueError("the base folder and the data folder are the same")
         self._temp: tempfile.TemporaryDirectory[str] | None = None
         if data_dir is None:
             self._temp = tempfile.TemporaryDirectory(prefix="mib-fake-oss-")
@@ -157,8 +176,10 @@ class ObjectStore:
         self._scratch = self.root / "scratch"
         self._lock = threading.Lock()
         self._index: list[str] | None = None
+        self._base_keys: set[str] | None = None
         for folder in (self._objects, self._meta, self._scratch):
             folder.mkdir(parents=True, exist_ok=True)
+        self._deleted = self._read_deleted()
 
     def close(self) -> None:
         if self._temp is not None:
@@ -168,19 +189,52 @@ class ObjectStore:
     def _meta_path(self, key: str) -> Path:
         return self._meta / f"{key}.json"
 
-    def _content_type(self, key: str) -> str:
+    def _read_deleted(self) -> set[str]:
+        """The base's keys deleted here, replayed from the log."""
+        deleted: set[str] = set()
         try:
-            return json.loads(self._meta_path(key).read_text("utf-8"))["content_type"]
+            lines = (self.root / _DELETED_LOG).read_text("utf-8").splitlines()
+        except FileNotFoundError:
+            return deleted
+        for line in lines:
+            (deleted.add if line.startswith("-") else deleted.discard)(line[1:])
+        return deleted
+
+    def _mark(self, key: str, *, deleted: bool) -> None:
+        """Record that the base's `key` is hidden, or shown again. Under the lock."""
+        if (key in self._deleted) == deleted:
+            return
+        with (self.root / _DELETED_LOG).open("a", encoding="utf-8", newline="\n") as log:
+            log.write(f"{'-' if deleted else '+'}{key}\n")
+        (self._deleted.add if deleted else self._deleted.discard)(key)
+
+    def _content_type(self, key: str, path: Path) -> str:
+        """The recorded type from the folder `path` is in, else the one its name implies."""
+        meta = self._meta_path(key)
+        if self._base is not None and path.is_relative_to(self._base / "objects"):
+            meta = self._base / "meta" / f"{key}.json"
+        try:
+            return json.loads(meta.read_text("utf-8"))["content_type"]
         except (OSError, ValueError, KeyError):
             return guess_content_type(key)
 
-    def _locate(self, key: str) -> Path | None:
+    @staticmethod
+    def _find(objects: Path, key: str) -> Path | None:
         """The file holding `key`: the plain path, else the `.__obj` beside a folder it names."""
-        path = self._objects / _checked(key)
+        path = objects / _checked(key)
         if path.is_file():
             return path
         shadow = path.with_name(path.name + _SHADOW)
         return shadow if shadow.is_file() else None
+
+    def _find_in_base(self, key: str) -> Path | None:
+        return self._find(self._base / "objects", key) if self._base is not None else None
+
+    def _locate(self, key: str) -> Path | None:
+        own = self._find(self._objects, key)
+        if own is not None or key in self._deleted:
+            return own
+        return self._find_in_base(key)
 
     def _make_room_for(self, target: Path) -> None:
         """Move any object that is a parent folder of `target` aside to its `.__obj` file."""
@@ -195,7 +249,7 @@ class ObjectStore:
         return StoredObject(
             path=path,
             size=stat.st_size,
-            content_type=self._content_type(key),
+            content_type=self._content_type(key, path),
             last_modified=datetime.fromtimestamp(stat.st_mtime, UTC),
             mtime_ns=stat.st_mtime_ns,
         )
@@ -241,6 +295,7 @@ class ObjectStore:
                         json.dumps({"content_type": content_type or guess_content_type(key)}),
                         "utf-8",
                     )
+                    self._mark(key, deleted=False)
                 except OSError as err:
                     raise KeyConflict(f"{key}: {err.strerror or err}") from err
         finally:
@@ -260,7 +315,10 @@ class ObjectStore:
     def delete(self, key: str) -> None:
         """Remove the object, and any folder it leaves empty. Absent is not an error."""
         with self._lock:
-            path = self._locate(key)
+            path = self._find(self._objects, key)
+            if self._find_in_base(key) is not None:
+                self._mark(key, deleted=True)
+                self._index = None
             if path is None:
                 return
             path.unlink()
@@ -279,19 +337,32 @@ class ObjectStore:
                         break
 
     def clear(self) -> None:
+        """Drop every object in `data_dir`. With a base, its objects show again."""
         with self._lock:
+            (self.root / _DELETED_LOG).unlink(missing_ok=True)
+            self._deleted.clear()
             for folder in (self._objects, self._meta):
                 self._index = None
                 shutil.rmtree(folder, ignore_errors=True)
                 folder.mkdir(parents=True, exist_ok=True)
 
-    def _walk(self) -> list[str]:
+    @staticmethod
+    def _walk(objects: Path) -> set[str]:
         found = set()
-        for base, _, names in os.walk(self._objects):
+        for base, _, names in os.walk(objects):
             for name in names:
-                key = (Path(base) / name).relative_to(self._objects).as_posix()
+                key = (Path(base) / name).relative_to(objects).as_posix()
                 found.add(key.removesuffix(_SHADOW))
-        return sorted(found)
+        return found
+
+    def _all_keys(self) -> list[str]:
+        """Both folders' keys. The base's are kept until `refresh()`: nothing here changes it."""
+        own = self._walk(self._objects)
+        if self._base is None:
+            return sorted(own)
+        if self._base_keys is None:
+            self._base_keys = self._walk(self._base / "objects")
+        return sorted(own | (self._base_keys - self._deleted))
 
     def keys(self) -> list[str]:
         """Every key, sorted. Walking 170,000 files takes minutes through a Docker bind mount,
@@ -299,13 +370,14 @@ class ObjectStore:
         server runs show up after `refresh()` (`POST /_refresh`), or a restart."""
         with self._lock:
             if self._index is None:
-                self._index = self._walk()
+                self._index = self._all_keys()
             return self._index
 
     def refresh(self) -> None:
-        """Forget the key index so the next listing walks the folder again."""
+        """Forget the key index so the next listing walks the folders again."""
         with self._lock:
             self._index = None
+            self._base_keys = None
 
     def listing(
         self, prefix: str, marker: str, limit: int
@@ -584,9 +656,10 @@ def running_fake_oss(
     bucket: str = "fake-bucket",
     access_keys: Mapping[str, str] | None = None,
     data_dir: str | os.PathLike[str] | None = None,
+    base_dir: str | os.PathLike[str] | None = None,
 ) -> Iterator[RunningFakeOSS]:
     """Serve a fake bucket on a free loopback port for the length of a `with` block."""
-    store = ObjectStore(data_dir)
+    store = ObjectStore(data_dir, base_dir)
     server = make_server(store, bucket=bucket, access_keys=access_keys)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -721,6 +794,11 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, default=int(os.environ.get("FAKE_OSS_PORT", "8000")))
     serve.add_argument("--data-dir", **data_dir)
     serve.add_argument(
+        "--base-dir",
+        default=os.environ.get("FAKE_OSS_BASE_DIR"),
+        help="a folder read when --data-dir lacks a key, never written (env FAKE_OSS_BASE_DIR)",
+    )
+    serve.add_argument(
         "--bucket",
         default=os.environ.get("FAKE_OSS_BUCKET", "fake-bucket"),
         help="the bucket name signatures are checked against",
@@ -759,7 +837,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command in {"seed", "pull"} and not args.data_dir:
         raise SystemExit(f"{args.command} needs --data-dir (or FAKE_OSS_DATA_DIR)")
-    store = ObjectStore(args.data_dir)
+    try:
+        store = ObjectStore(args.data_dir, getattr(args, "base_dir", None))
+    except (FileNotFoundError, ValueError) as err:
+        raise SystemExit(f"mib-fake-oss: {err}") from err
     try:
         if args.command == "seed":
             count = seed_from_dir(store, args.source, args.prefix, args.content_type)
@@ -777,7 +858,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(
             f"fake OSS on http://{args.host}:{server.server_port}"
-            f" (bucket {args.bucket}, objects in {store.root})",
+            f" (bucket {args.bucket}, objects in {store.root}"
+            f"{f' over {args.base_dir}' if args.base_dir else ''})",
             flush=True,
         )
         try:

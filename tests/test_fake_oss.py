@@ -250,3 +250,121 @@ def test_health_keys_and_reset():
 def test_unsupported_methods_are_405(method):
     status, _, _ = handle_request(ObjectStore(), method, "/k", {}, b"")
     assert status == 405
+
+
+def snapshot(folder):
+    """Every file below `folder` with its bytes, to prove that nothing in it changed."""
+    return {
+        p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()
+    }
+
+
+@pytest.fixture
+def base(tmp_path):
+    """A filled base folder: a page, a source that is also a folder of its annexes, and a text."""
+    folder = tmp_path / "base"
+    store = ObjectStore(folder)
+    store.put("v1/html/a", b"<p>base</p>", "text/html")
+    store.put("v1/source/a", b"%PDF base", "application/pdf")
+    store.put("v1/source/a/annexes/1", b"annex", "application/pdf")
+    store.put("v1/text/a/h1", b"text", "text/plain")
+    return folder
+
+
+def test_a_base_is_read_with_its_own_content_type(tmp_path, base):
+    store = ObjectStore(tmp_path / "mine", base)
+    got = store.get("v1/source/a")
+    assert (got.body, got.content_type) == (b"%PDF base", "application/pdf")
+    assert store.get("v1/source/none") is None
+
+
+def test_my_own_object_wins_over_the_base(tmp_path, base):
+    store = ObjectStore(tmp_path / "mine", base)
+    store.put("v1/html/a", b"mine", "text/plain")
+    got = store.get("v1/html/a")
+    assert (got.body, got.content_type) == (b"mine", "text/plain")
+    assert store.keys().count("v1/html/a") == 1
+
+
+def test_deleting_a_base_object_hides_it_after_a_restart_too(tmp_path, base):
+    store = ObjectStore(tmp_path / "mine", base)
+    store.put("v1/html/a", b"mine", "text/html")
+    store.delete("v1/html/a")
+    for each in (store, ObjectStore(tmp_path / "mine", base)):
+        assert each.get("v1/html/a") is None
+        assert "v1/html/a" not in each.keys()
+
+
+def test_writing_after_a_delete_brings_the_key_back(tmp_path, base):
+    store = ObjectStore(tmp_path / "mine", base)
+    store.delete("v1/html/a")
+    store.put("v1/html/a", b"again", "text/html")
+    again = ObjectStore(tmp_path / "mine", base)
+    assert again.get("v1/html/a").body == b"again"
+    assert "v1/html/a" in again.keys()
+
+
+def test_reset_drops_my_changes_and_shows_the_base_again(tmp_path, base):
+    with running_fake_oss(data_dir=tmp_path / "mine", base_dir=base) as oss:
+        before = oss.store.keys()
+        oss.store.put("v1/html/a", b"mine", "text/html")
+        oss.store.put("v1/html/new", b"new", "text/html")
+        oss.store.delete("v1/text/a/h1")
+        assert httpx.post(f"{oss.endpoint}/_reset", timeout=5).status_code == 204
+        assert oss.store.keys() == before
+        assert oss.store.get("v1/html/a").body == b"<p>base</p>"
+    assert ObjectStore(tmp_path / "mine", base).keys() == before
+
+
+def test_a_key_and_a_key_below_it_can_sit_in_different_folders(tmp_path, base):
+    store = ObjectStore(tmp_path / "mine", base)
+    store.put("v1/html/a/part", b"below", "text/html")
+    store.put("v1/text/a", b"above", "text/plain")
+    assert store.get("v1/html/a").body == b"<p>base</p>"
+    assert store.get("v1/html/a/part").body == b"below"
+    assert store.get("v1/text/a").body == b"above"
+    assert store.get("v1/text/a/h1").body == b"text"
+
+
+def test_a_listing_merges_both_folders_in_order_and_pages_across_them(tmp_path, base):
+    with running_fake_oss(data_dir=tmp_path / "mine", base_dir=base) as oss:
+        oss.store.put("v1/html/0", b"0", "text/html")
+        oss.store.put("v1/source/b", b"b", "application/pdf")
+        oss.store.put("v1/html/a", b"mine", "text/html")
+        oss.store.delete("v1/text/a/h1")
+
+        async def walk(c):
+            seen, marker = [], None
+            while True:
+                page = await c.list_objects("v1/", max_keys=2, marker=marker)
+                seen += [e.key for e in page.entries]
+                marker = page.next_marker
+                if not marker:
+                    return seen
+
+        assert run(oss, walk) == [
+            "v1/html/0",
+            "v1/html/a",
+            "v1/source/a",
+            "v1/source/a/annexes/1",
+            "v1/source/b",
+        ]
+
+
+def test_the_base_is_never_written(tmp_path, base):
+    before = snapshot(base)
+    store = ObjectStore(tmp_path / "mine", base)
+    for key in ("v1/html/a", "v1/source/a", "v1/source/a/annexes/1", "v1/new"):
+        store.put(key, b"changed", "text/plain")
+        store.delete(key)
+    store.delete("v1/text/a/h1")
+    store.keys()
+    store.clear()
+    assert snapshot(base) == before
+
+
+def test_a_missing_or_shared_base_stops_the_server(tmp_path, base):
+    with pytest.raises(SystemExit, match="no objects folder"):
+        main(["serve", "--data-dir", str(tmp_path / "mine"), "--base-dir", str(tmp_path / "gone")])
+    with pytest.raises(SystemExit, match="the same"):
+        main(["serve", "--data-dir", str(base), "--base-dir", str(base)])
